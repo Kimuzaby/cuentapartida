@@ -5,11 +5,20 @@ import {
   LoaderCircle,
   ReceiptText,
   Sparkles,
+  UsersRound,
 } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import { supabase } from '../lib/supabase.js'
 
 const SLUG_CHARACTERS = 'abcdefghjkmnpqrstuvwxyz23456789'
+const DEMO_ITEMS = [
+  { name: 'Pupusa Revuelta', price: 1.5 },
+  { name: 'Pupusa Revuelta', price: 1.5 },
+  { name: 'Pupusa de Queso', price: 1.25 },
+  { name: 'Orden de Yuca Frita', price: 4.5 },
+  { name: 'Horchata', price: 2 },
+  { name: 'Horchata', price: 2 },
+]
 
 function createRoomSlug() {
   const randomBytes = crypto.getRandomValues(new Uint8Array(4))
@@ -113,6 +122,8 @@ export default function HomePage() {
   const navigate = useNavigate()
   const fileInputRef = useRef(null)
   const [creating, setCreating] = useState(false)
+  const [creatingDemo, setCreatingDemo] = useState(false)
+  const [demoMessage, setDemoMessage] = useState('')
   const [scanning, setScanning] = useState(false)
   const [scanMessage, setScanMessage] = useState('')
   const [error, setError] = useState('')
@@ -134,6 +145,58 @@ export default function HomePage() {
     }
 
     navigate(`/sala/${data.slug}`)
+  }
+
+  async function createDemoRoom() {
+    if (!supabase) {
+      setError('Falta configurar la conexión con Supabase.')
+      return
+    }
+
+    setCreatingDemo(true)
+    setError('')
+    setDemoMessage('Creando la sala de prueba…')
+    let roomId = ''
+
+    try {
+      const { data: room, error: roomError } = await insertRoomWithRetries({
+        restaurant_name: 'Pupusería La Bendición',
+        currency: '$',
+        tip_percent: 10,
+      })
+      if (roomError || !room) throw roomError || new Error('No se creó la sala.')
+      roomId = room.id
+
+      setDemoMessage('Agregando los platos…')
+      const itemIds = []
+      for (const item of DEMO_ITEMS) {
+        const { data, error: itemError } = await supabase
+          .from('items')
+          .insert({ room_id: room.id, ...item })
+          .select('id')
+          .single()
+        if (itemError || !data) throw itemError || new Error('No se guardó un plato.')
+        itemIds.push(data.id)
+      }
+
+      setDemoMessage('Preparando ejemplos de reparto…')
+      const { error: claimsError } = await supabase.from('claims').insert([
+        { item_id: itemIds[0], participant_name: 'Xavi' },
+        { item_id: itemIds[4], participant_name: 'Xavi' },
+        { item_id: itemIds[0], participant_name: 'Ana' },
+        { item_id: itemIds[4], participant_name: 'Ana' },
+      ])
+      if (claimsError) throw claimsError
+
+      navigate(`/sala/${room.slug}`)
+    } catch (demoError) {
+      if (roomId) await supabase.from('rooms').delete().eq('id', roomId)
+      console.error('Demo room creation failed:', demoError)
+      setError('No pudimos preparar la sala demo. Intenta de nuevo o crea una cuenta manual.')
+    } finally {
+      setCreatingDemo(false)
+      setDemoMessage('')
+    }
   }
 
   async function scanReceipt(event) {
@@ -199,7 +262,7 @@ export default function HomePage() {
     }
   }
 
-  const busy = creating || scanning
+  const busy = creating || creatingDemo || scanning
 
   return (
     <main className="grid min-h-dvh place-items-center px-5 py-10">
@@ -247,9 +310,23 @@ export default function HomePage() {
             <span>{scanning ? scanMessage || 'Analizando la cuenta…' : 'Escanear foto de cuenta'}</span>
           </button>
 
+          <button
+            type="button"
+            onClick={createDemoRoom}
+            disabled={busy}
+            className="mt-3 flex min-h-14 w-full items-center justify-center gap-2 rounded-2xl border border-emerald-200 bg-emerald-50 px-5 py-4 text-base font-semibold text-emerald-900 transition hover:border-emerald-300 hover:bg-emerald-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700 disabled:cursor-wait disabled:opacity-70"
+          >
+            {creatingDemo ? (
+              <LoaderCircle className="size-5 animate-spin" aria-hidden="true" />
+            ) : (
+              <UsersRound className="size-5" aria-hidden="true" />
+            )}
+            {creatingDemo ? demoMessage || 'Preparando demo…' : 'Probar con cuenta demo en vivo'}
+          </button>
+
           <div className="my-5 flex items-center gap-3 text-xs font-medium uppercase tracking-wider text-stone-400">
             <span className="h-px flex-1 bg-stone-200" />
-            o
+            o empieza sin foto
             <span className="h-px flex-1 bg-stone-200" />
           </div>
 
@@ -257,14 +334,14 @@ export default function HomePage() {
             type="button"
             onClick={createQuickRoom}
             disabled={busy}
-            className="flex min-h-14 w-full items-center justify-center gap-2 rounded-2xl border border-stone-300 bg-white px-5 py-4 text-base font-semibold text-stone-800 transition hover:border-stone-400 hover:bg-stone-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700 disabled:cursor-wait disabled:opacity-70"
+            className="flex min-h-12 w-full items-center justify-center gap-2 rounded-xl px-4 text-sm font-semibold text-stone-700 transition hover:bg-stone-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700 disabled:cursor-wait disabled:opacity-70"
           >
             {creating ? (
-              <LoaderCircle className="size-5 animate-spin" aria-hidden="true" />
+              <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
             ) : (
               <>
-                Crear sala rápida
-                <ArrowRight className="size-5" aria-hidden="true" />
+                Crear cuenta manual
+                <ArrowRight className="size-4" aria-hidden="true" />
               </>
             )}
           </button>

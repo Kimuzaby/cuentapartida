@@ -3,13 +3,17 @@ import {
   ArrowLeft,
   Check,
   CircleAlert,
+  Copy,
   LoaderCircle,
+  Pencil,
   Plus,
   ReceiptText,
+  Trash2,
   UserRound,
   UsersRound,
   Wifi,
   WifiOff,
+  X,
 } from 'lucide-react'
 import { Link, useParams } from 'react-router-dom'
 import { supabase } from '../lib/supabase.js'
@@ -83,12 +87,18 @@ export default function RoomPage() {
   const [itemPrice, setItemPrice] = useState('')
   const [savingItem, setSavingItem] = useState(false)
   const [itemError, setItemError] = useState('')
+  const [itemActionError, setItemActionError] = useState('')
+  const [editingItemId, setEditingItemId] = useState('')
+  const [editingItemName, setEditingItemName] = useState('')
+  const [editingItemPrice, setEditingItemPrice] = useState('')
+  const [itemActionId, setItemActionId] = useState('')
   const [busyItemId, setBusyItemId] = useState('')
   const [claimError, setClaimError] = useState('')
   const [savingTip, setSavingTip] = useState(false)
   const [showCustomTip, setShowCustomTip] = useState(false)
   const [customTip, setCustomTip] = useState('')
   const [tipError, setTipError] = useState('')
+  const [linkCopied, setLinkCopied] = useState(false)
   const itemsRef = useRef([])
 
   const {
@@ -372,6 +382,93 @@ export default function RoomPage() {
     setSavingItem(false)
   }
 
+  function startEditingItem(item) {
+    setEditingItemId(item.id)
+    setEditingItemName(item.name)
+    setEditingItemPrice(String(item.price))
+    setItemActionError('')
+  }
+
+  function cancelEditingItem() {
+    setEditingItemId('')
+    setEditingItemName('')
+    setEditingItemPrice('')
+  }
+
+  async function saveItemEdit(event, item) {
+    event.preventDefault()
+    const name = editingItemName.trim()
+    const price = Number(editingItemPrice)
+    if (!name || !Number.isFinite(price) || price < 0 || !supabase) return
+
+    setItemActionId(item.id)
+    setItemActionError('')
+    const { data, error } = await supabase
+      .from('items')
+      .update({ name, price })
+      .eq('id', item.id)
+      .select('*')
+      .single()
+
+    if (error) {
+      setItemActionError(`No se pudo actualizar el plato: ${error.message}`)
+    } else if (data) {
+      itemsRef.current = itemsRef.current.map((current) => (
+        current.id === data.id ? data : current
+      ))
+      setItems((currentItems) => currentItems.map((current) => (
+        current.id === data.id ? data : current
+      )))
+      cancelEditingItem()
+    }
+    setItemActionId('')
+  }
+
+  async function deleteItem(item) {
+    if (!supabase || itemActionId) return
+    const confirmed = window.confirm(`¿Eliminar “${item.name}” de la cuenta? También se borrarán sus reclamos.`)
+    if (!confirmed) return
+
+    setItemActionId(item.id)
+    setItemActionError('')
+    const { error } = await supabase
+      .from('items')
+      .delete()
+      .eq('id', item.id)
+
+    if (error) {
+      setItemActionError(`No se pudo eliminar el plato: ${error.message}`)
+    } else {
+      itemsRef.current = itemsRef.current.filter((current) => current.id !== item.id)
+      setItems((currentItems) => currentItems.filter((current) => current.id !== item.id))
+      setClaims((currentClaims) => currentClaims.filter((claim) => claim.item_id !== item.id))
+      if (editingItemId === item.id) cancelEditingItem()
+    }
+    setItemActionId('')
+  }
+
+  async function copyRoomLink() {
+    try {
+      await navigator.clipboard.writeText(window.location.href)
+    } catch {
+      const field = document.createElement('textarea')
+      field.value = window.location.href
+      field.style.position = 'fixed'
+      field.style.opacity = '0'
+      document.body.appendChild(field)
+      field.select()
+      const copied = document.execCommand('copy')
+      field.remove()
+      if (!copied) {
+        setLiveError('No se pudo copiar el enlace. Copia la dirección desde el navegador.')
+        return
+      }
+    }
+
+    setLinkCopied(true)
+    window.setTimeout(() => setLinkCopied(false), 1800)
+  }
+
   async function toggleClaim(item) {
     if (!participantName || !supabase || busyItemId) return
 
@@ -523,7 +620,21 @@ export default function RoomPage() {
                   <h1 className="mt-2 text-2xl font-semibold tracking-tight text-stone-950 sm:text-3xl">
                     {room.restaurant_name || 'Cuenta compartida'}
                   </h1>
-                  <p className="mt-1 text-sm text-stone-500">Código: {room.slug}</p>
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <p className="text-sm text-stone-500">Código: {room.slug}</p>
+                    <button
+                      type="button"
+                      onClick={copyRoomLink}
+                      className="inline-flex min-h-10 items-center gap-1.5 rounded-xl px-3 text-xs font-semibold text-emerald-800 transition hover:bg-emerald-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700"
+                    >
+                      {linkCopied ? (
+                        <Check className="size-3.5" aria-hidden="true" />
+                      ) : (
+                        <Copy className="size-3.5" aria-hidden="true" />
+                      )}
+                      {linkCopied ? '¡Link copiado!' : 'Copiar link de sala'}
+                    </button>
+                  </div>
                 </div>
                 <span className={`mt-1 inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ${realtimeStatus === 'connected' ? 'bg-emerald-50 text-emerald-800' : 'bg-amber-50 text-amber-800'}`}>
                   {realtimeStatus === 'connected' ? (
@@ -741,47 +852,131 @@ export default function RoomPage() {
                         )
 
                         return (
-                          <li key={item.id}>
-                            <button
-                              type="button"
-                              onClick={() => toggleClaim(item)}
-                              disabled={busyItemId !== ''}
-                              aria-pressed={isClaimed}
-                              className={`w-full rounded-2xl border p-4 text-left transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700 disabled:cursor-wait disabled:opacity-70 ${isClaimed ? 'border-emerald-300 bg-emerald-50/70' : 'border-stone-200 bg-white hover:border-stone-300 hover:bg-stone-50'}`}
-                            >
-                              <span className="flex items-start justify-between gap-4">
-                                <span className="min-w-0">
-                                  <span className="block break-words text-sm font-semibold text-stone-900">
-                                    {item.name}
-                                  </span>
-                                  <span className="mt-1 block text-xs text-stone-500">
-                                    {itemClaims.length
-                                      ? `${itemClaims.length} ${itemClaims.length === 1 ? 'persona comparte' : 'personas comparten'} · ${formatPrice(itemShare, room.currency)} por persona`
-                                      : 'Sin asignar · toca para reclamar'}
-                                  </span>
-                                </span>
-                                <span className="shrink-0 text-sm font-semibold tabular-nums text-stone-950">
-                                  {formatPrice(item.price, room.currency)}
-                                </span>
-                              </span>
-                              {itemClaims.length > 0 && (
-                                <span className="mt-3 flex flex-wrap gap-2">
-                                  {itemClaims.map((claim) => (
-                                    <span
-                                      key={claim.id}
-                                      className={`inline-flex min-h-8 items-center rounded-full px-3 py-1 text-xs font-medium ${claim.participant_name === participantName ? 'bg-emerald-700 text-white' : 'bg-stone-100 text-stone-700'}`}
-                                    >
-                                      {claim.participant_name} · {formatPrice(itemShare, room.currency)}
+                          <li
+                            key={item.id}
+                            className={`overflow-hidden rounded-2xl border transition ${isClaimed ? 'border-emerald-300 bg-emerald-50/70' : 'border-stone-200 bg-white'}`}
+                          >
+                            {editingItemId === item.id ? (
+                              <form onSubmit={(event) => saveItemEdit(event, item)} className="space-y-3 bg-stone-50 p-4">
+                                <label className="sr-only" htmlFor={`edit-name-${item.id}`}>Nombre del plato</label>
+                                <input
+                                  id={`edit-name-${item.id}`}
+                                  required
+                                  maxLength={120}
+                                  value={editingItemName}
+                                  onChange={(event) => setEditingItemName(event.target.value)}
+                                  className="min-h-11 w-full rounded-xl border border-stone-300 bg-white px-3 text-sm outline-none focus:border-emerald-700 focus:ring-2 focus:ring-emerald-700/15"
+                                />
+                                <div className="flex gap-2">
+                                  <label className="sr-only" htmlFor={`edit-price-${item.id}`}>Precio</label>
+                                  <div className="flex min-h-11 min-w-0 flex-1 items-center rounded-xl border border-stone-300 bg-white px-3 focus-within:border-emerald-700 focus-within:ring-2 focus-within:ring-emerald-700/15">
+                                    <span className="text-sm text-stone-500">{room.currency || '$'}</span>
+                                    <input
+                                      id={`edit-price-${item.id}`}
+                                      type="number"
+                                      inputMode="decimal"
+                                      min="0"
+                                      step="0.01"
+                                      required
+                                      value={editingItemPrice}
+                                      onChange={(event) => setEditingItemPrice(event.target.value)}
+                                      className="h-10 min-w-0 flex-1 bg-transparent px-2 text-sm outline-none"
+                                    />
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={cancelEditingItem}
+                                    disabled={itemActionId !== ''}
+                                    aria-label="Cancelar edición"
+                                    className="grid size-11 shrink-0 place-items-center rounded-xl border border-stone-300 bg-white text-stone-600 hover:bg-stone-100 disabled:opacity-60"
+                                  >
+                                    <X className="size-4" aria-hidden="true" />
+                                  </button>
+                                  <button
+                                    type="submit"
+                                    disabled={itemActionId !== '' || !editingItemName.trim() || editingItemPrice === ''}
+                                    aria-label="Guardar cambios"
+                                    className="grid size-11 shrink-0 place-items-center rounded-xl bg-emerald-700 text-white hover:bg-emerald-800 disabled:opacity-60"
+                                  >
+                                    {itemActionId === item.id ? (
+                                      <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
+                                    ) : (
+                                      <Check className="size-4" aria-hidden="true" />
+                                    )}
+                                  </button>
+                                </div>
+                              </form>
+                            ) : (
+                              <>
+                                <div className="flex items-start gap-1 p-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleClaim(item)}
+                                    disabled={busyItemId !== '' || itemActionId !== ''}
+                                    aria-pressed={isClaimed}
+                                    className="min-h-16 min-w-0 flex-1 rounded-xl p-2 text-left transition hover:bg-black/[0.025] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700 disabled:cursor-wait disabled:opacity-70"
+                                  >
+                                    <span className="flex items-start justify-between gap-4">
+                                      <span className="min-w-0">
+                                        <span className="block break-words text-sm font-semibold text-stone-900">
+                                          {item.name}
+                                        </span>
+                                        <span className="mt-1 block text-xs text-stone-500">
+                                          {itemClaims.length
+                                            ? `${itemClaims.length} ${itemClaims.length === 1 ? 'persona comparte' : 'personas comparten'} · ${formatPrice(itemShare, room.currency)} por persona`
+                                            : 'Sin asignar · toca para reclamar'}
+                                        </span>
+                                      </span>
+                                      <span className="shrink-0 text-sm font-semibold tabular-nums text-stone-950">
+                                        {formatPrice(item.price, room.currency)}
+                                      </span>
                                     </span>
-                                  ))}
-                                </span>
-                              )}
-                            </button>
+                                  </button>
+                                  <div className="flex shrink-0 items-center gap-0.5 pt-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => startEditingItem(item)}
+                                      disabled={itemActionId !== ''}
+                                      aria-label={`Editar ${item.name}`}
+                                      className="grid size-10 place-items-center rounded-xl text-stone-500 transition hover:bg-stone-100 hover:text-stone-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700 disabled:opacity-50"
+                                    >
+                                      <Pencil className="size-4" aria-hidden="true" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => deleteItem(item)}
+                                      disabled={itemActionId !== ''}
+                                      aria-label={`Eliminar ${item.name}`}
+                                      className="grid size-10 place-items-center rounded-xl text-stone-500 transition hover:bg-rose-50 hover:text-rose-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-700 disabled:opacity-50"
+                                    >
+                                      {itemActionId === item.id ? (
+                                        <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
+                                      ) : (
+                                        <Trash2 className="size-4" aria-hidden="true" />
+                                      )}
+                                    </button>
+                                  </div>
+                                </div>
+                                {itemClaims.length > 0 && (
+                                  <div className="flex flex-wrap gap-2 px-3 pb-3">
+                                    {itemClaims.map((claim) => (
+                                      <span
+                                        key={claim.id}
+                                        className={`inline-flex min-h-8 items-center rounded-full px-3 py-1 text-xs font-medium ${claim.participant_name === participantName ? 'bg-emerald-700 text-white' : 'bg-stone-100 text-stone-700'}`}
+                                      >
+                                        {claim.participant_name} · {formatPrice(itemShare, room.currency)}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                              </>
+                            )}
                           </li>
                         )
                       })}
                     </ul>
                   )}
+                  {itemActionError && <p className="mt-3 text-sm text-rose-700" role="alert">{itemActionError}</p>}
                   {claimError && <p className="mt-3 text-sm text-rose-700" role="alert">{claimError}</p>}
                   <p className="mt-4 text-xs leading-5 text-stone-500">
                     Toca un plato para agregarlo o quitarlo de tu parte.
