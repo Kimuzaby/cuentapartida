@@ -1,16 +1,21 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
+  Check,
   CircleAlert,
   LoaderCircle,
   Plus,
   ReceiptText,
   UserRound,
+  UsersRound,
+  Wifi,
+  WifiOff,
 } from 'lucide-react'
 import { Link, useParams } from 'react-router-dom'
 import { supabase } from '../lib/supabase.js'
 
 const NAME_STORAGE_KEY = 'cuentapartida:participantName'
+const TIP_PRESETS = [0, 10, 15]
 
 function getSavedName() {
   try {
@@ -24,33 +29,177 @@ function formatPrice(price, currency) {
   const amount = new Intl.NumberFormat('es-GT', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
-  }).format(Number(price))
+  }).format(Number(price) || 0)
 
   return `${currency || '$'}${amount}`
+}
+
+function calculateShares(items, claims) {
+  const claimsByItem = new Map()
+
+  for (const claim of claims) {
+    const itemClaims = claimsByItem.get(claim.item_id) || []
+    itemClaims.push(claim)
+    claimsByItem.set(claim.item_id, itemClaims)
+  }
+
+  const participantSubtotals = new Map()
+  let subtotal = 0
+  let assignedSubtotal = 0
+
+  for (const item of items) {
+    const price = Number(item.price) || 0
+    subtotal += price
+
+    const itemClaims = claimsByItem.get(item.id) || []
+    if (!itemClaims.length) continue
+
+    assignedSubtotal += price
+    const share = price / itemClaims.length
+    for (const claim of itemClaims) {
+      participantSubtotals.set(
+        claim.participant_name,
+        (participantSubtotals.get(claim.participant_name) || 0) + share,
+      )
+    }
+  }
+
+  return { claimsByItem, participantSubtotals, subtotal, assignedSubtotal }
 }
 
 export default function RoomPage() {
   const { slug } = useParams()
   const [room, setRoom] = useState(null)
   const [items, setItems] = useState([])
+  const [claims, setClaims] = useState([])
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
+  const [liveError, setLiveError] = useState('')
+  const [realtimeStatus, setRealtimeStatus] = useState('connecting')
   const [participantName, setParticipantName] = useState(getSavedName)
   const [nameDraft, setNameDraft] = useState(getSavedName)
-  const [editingName, setEditingName] = useState(!getSavedName())
+  const [editingName, setEditingName] = useState(() => !getSavedName())
   const [itemName, setItemName] = useState('')
   const [itemPrice, setItemPrice] = useState('')
   const [savingItem, setSavingItem] = useState(false)
   const [itemError, setItemError] = useState('')
+  const [busyItemId, setBusyItemId] = useState('')
+  const [claimError, setClaimError] = useState('')
+  const [savingTip, setSavingTip] = useState(false)
+  const [showCustomTip, setShowCustomTip] = useState(false)
+  const [customTip, setCustomTip] = useState('')
+  const [tipError, setTipError] = useState('')
+  const itemsRef = useRef([])
+
+  const {
+    claimsByItem,
+    participantSubtotals,
+    subtotal,
+    assignedSubtotal,
+  } = useMemo(() => calculateShares(items, claims), [items, claims])
+  const tipPercent = Number(room?.tip_percent ?? 10)
+  const tipTotal = subtotal * (tipPercent / 100)
+  const accountTotal = subtotal + tipTotal
+  const unassignedSubtotal = Math.max(0, subtotal - assignedSubtotal)
+  const assignedProgress = subtotal > 0
+    ? Math.min(100, (assignedSubtotal / subtotal) * 100)
+    : 0
+  const ownSubtotal = participantName
+    ? participantSubtotals.get(participantName) || 0
+    : 0
+  const ownTotal = ownSubtotal * (1 + tipPercent / 100)
+  const participantTotals = Array.from(participantSubtotals.entries())
+    .map(([name, personSubtotal]) => ({
+      name,
+      subtotal: personSubtotal,
+      tip: personSubtotal * (tipPercent / 100),
+      total: personSubtotal * (1 + tipPercent / 100),
+    }))
+    .sort((first, second) => first.name.localeCompare(second.name, 'es'))
 
   useEffect(() => {
     let isCurrent = true
+    let channel
+
+    const setCurrentItems = (nextItems) => {
+      itemsRef.current = nextItems
+      setItems(nextItems)
+    }
+
+    async function refreshClaims(itemIds = itemsRef.current.map((item) => item.id)) {
+      if (!isCurrent || !supabase) return
+      if (!itemIds.length) {
+        setClaims([])
+        return
+      }
+
+      const { data, error } = await supabase
+        .from('claims')
+        .select('*')
+        .in('item_id', itemIds)
+
+      if (!isCurrent) return
+      if (error) {
+        setLiveError(error.message)
+        return
+      }
+
+      setLiveError('')
+      setClaims(data || [])
+    }
+
+    async function refreshItemsAndClaims(roomId) {
+      if (!isCurrent || !supabase) return
+
+      const { data, error } = await supabase
+        .from('items')
+        .select('*')
+        .eq('room_id', roomId)
+        .order('created_at', { ascending: true })
+
+      if (!isCurrent) return
+      if (error) {
+        setLiveError(error.message)
+        return
+      }
+
+      setLiveError('')
+      const nextItems = data || []
+      setCurrentItems(nextItems)
+      await refreshClaims(nextItems.map((item) => item.id))
+    }
+
+    async function refreshRoom(roomId) {
+      if (!isCurrent || !supabase) return
+
+      const { data, error } = await supabase
+        .from('rooms')
+        .select('*')
+        .eq('id', roomId)
+        .maybeSingle()
+
+      if (!isCurrent) return
+      if (error) {
+        setLiveError(error.message)
+        return
+      }
+      if (!data) {
+        setLoadError('Esta sala ya no está disponible.')
+        return
+      }
+
+      setRoom(data)
+      setCustomTip(String(data.tip_percent ?? 10))
+      setLiveError('')
+    }
 
     async function loadRoom() {
       setLoading(true)
       setLoadError('')
+      setLiveError('')
       setRoom(null)
-      setItems([])
+      setClaims([])
+      setCurrentItems([])
 
       if (!supabase) {
         setLoadError('Falta configurar la conexión con Supabase.')
@@ -65,18 +214,19 @@ export default function RoomPage() {
         .maybeSingle()
 
       if (!isCurrent) return
-
       if (roomError) {
         setLoadError(roomError.message)
         setLoading(false)
         return
       }
-
       if (!roomData) {
         setLoadError('No encontramos esta sala. Revisa el enlace e intenta de nuevo.')
         setLoading(false)
         return
       }
+
+      setRoom(roomData)
+      setCustomTip(String(roomData.tip_percent ?? 10))
 
       const { data: itemData, error: itemsError } = await supabase
         .from('items')
@@ -85,22 +235,90 @@ export default function RoomPage() {
         .order('created_at', { ascending: true })
 
       if (!isCurrent) return
-
       if (itemsError) {
         setLoadError(itemsError.message)
         setLoading(false)
         return
       }
 
-      setRoom(roomData)
-      setItems(itemData || [])
+      const nextItems = itemData || []
+      setCurrentItems(nextItems)
+
+      if (nextItems.length) {
+        const { data: claimData, error: claimsError } = await supabase
+          .from('claims')
+          .select('*')
+          .in('item_id', nextItems.map((item) => item.id))
+
+        if (!isCurrent) return
+        if (claimsError) {
+          setLoadError(claimsError.message)
+          setLoading(false)
+          return
+        }
+        setClaims(claimData || [])
+      }
+
       setLoading(false)
+
+      const roomId = roomData.id
+      channel = supabase
+        .channel(`room-${roomId}`)
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'rooms' },
+          (payload) => {
+            const changedRoom = payload.new || payload.old
+            if (changedRoom?.id !== roomId) return
+
+            if (payload.eventType === 'DELETE') {
+              setLoadError('Esta sala ya no está disponible.')
+              return
+            }
+
+            setRoom(payload.new)
+            setCustomTip(String(payload.new.tip_percent ?? 10))
+          },
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'items' },
+          (payload) => {
+            const changedItem = payload.new || payload.old
+            const knownItem = itemsRef.current.some((item) => item.id === changedItem?.id)
+            const belongsToRoom = payload.new?.room_id === roomId
+              || payload.old?.room_id === roomId
+              || knownItem
+
+            if (belongsToRoom) void refreshItemsAndClaims(roomId)
+          },
+        )
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'claims' },
+          () => void refreshClaims(),
+        )
+        .subscribe((status) => {
+          if (!isCurrent) return
+          if (status === 'SUBSCRIBED') {
+            setRealtimeStatus('connected')
+            setLiveError('')
+            void refreshRoom(roomId)
+            void refreshItemsAndClaims(roomId)
+          } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+            setRealtimeStatus('disconnected')
+            setLiveError('La conexión en vivo se interrumpió. Intentando reconectar…')
+          } else if (status === 'CLOSED') {
+            setRealtimeStatus('disconnected')
+          }
+        })
     }
 
     loadRoom()
 
     return () => {
       isCurrent = false
+      if (channel && supabase) void supabase.removeChannel(channel)
     }
   }, [slug])
 
@@ -147,11 +365,113 @@ export default function RoomPage() {
       return
     }
 
+    itemsRef.current = [...itemsRef.current, data]
     setItems((currentItems) => [...currentItems, data])
     setItemName('')
     setItemPrice('')
     setSavingItem(false)
   }
+
+  async function toggleClaim(item) {
+    if (!participantName || !supabase || busyItemId) return
+
+    const existingClaim = claims.find(
+      (claim) => claim.item_id === item.id
+        && claim.participant_name === participantName,
+    )
+
+    setBusyItemId(item.id)
+    setClaimError('')
+
+    if (existingClaim) {
+      const { error } = await supabase
+        .from('claims')
+        .delete()
+        .eq('id', existingClaim.id)
+
+      if (error) {
+        setClaimError(error.message)
+      } else {
+        setClaims((currentClaims) => currentClaims.filter(
+          (claim) => claim.id !== existingClaim.id,
+        ))
+      }
+    } else {
+      const { data, error } = await supabase
+        .from('claims')
+        .insert({ item_id: item.id, participant_name: participantName })
+        .select('*')
+        .single()
+
+      if (error?.code === '23505') {
+        await refreshClaimsForCurrentItems()
+      } else if (error) {
+        setClaimError(error.message)
+      } else if (data) {
+        setClaims((currentClaims) => [
+          ...currentClaims.filter((claim) => claim.id !== data.id),
+          data,
+        ])
+      }
+    }
+
+    setBusyItemId('')
+  }
+
+  async function refreshClaimsForCurrentItems() {
+    if (!supabase) return
+    const itemIds = itemsRef.current.map((item) => item.id)
+    if (!itemIds.length) {
+      setClaims([])
+      return
+    }
+
+    const { data, error } = await supabase
+      .from('claims')
+      .select('*')
+      .in('item_id', itemIds)
+
+    if (error) {
+      setClaimError(error.message)
+      return
+    }
+    setClaims(data || [])
+  }
+
+  async function updateTip(nextTip) {
+    const value = Number(nextTip)
+    if (!Number.isInteger(value) || value < 0 || value > 100 || !room || !supabase) {
+      setTipError('Ingresa un porcentaje entero entre 0 y 100.')
+      return false
+    }
+
+    setSavingTip(true)
+    setTipError('')
+    const { data, error } = await supabase
+      .from('rooms')
+      .update({ tip_percent: value })
+      .eq('id', room.id)
+      .select('*')
+      .single()
+
+    setSavingTip(false)
+    if (error) {
+      setTipError(error.message)
+      return false
+    }
+
+    setRoom(data)
+    setCustomTip(String(value))
+    setShowCustomTip(!TIP_PRESETS.includes(value))
+    return true
+  }
+
+  async function applyCustomTip(event) {
+    event.preventDefault()
+    await updateTip(customTip)
+  }
+
+  const selectedPreset = TIP_PRESETS.includes(tipPercent) ? tipPercent : 'custom'
 
   return (
     <main className="min-h-dvh px-4 py-5 sm:px-6 sm:py-8">
@@ -195,13 +515,25 @@ export default function RoomPage() {
         ) : (
           <>
             <section className="rounded-3xl border border-stone-200/80 bg-white p-5 shadow-[0_18px_60px_-42px_rgba(28,25,23,0.3)] sm:p-7">
-              <p className="text-xs font-semibold uppercase tracking-[0.16em] text-emerald-800">
-                Sala compartida
-              </p>
-              <h1 className="mt-2 text-2xl font-semibold tracking-tight text-stone-950 sm:text-3xl">
-                {room.restaurant_name || 'Cuenta compartida'}
-              </h1>
-              <p className="mt-1 text-sm text-stone-500">Código: {room.slug}</p>
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <p className="text-xs font-semibold uppercase tracking-[0.16em] text-emerald-800">
+                    Sala compartida
+                  </p>
+                  <h1 className="mt-2 text-2xl font-semibold tracking-tight text-stone-950 sm:text-3xl">
+                    {room.restaurant_name || 'Cuenta compartida'}
+                  </h1>
+                  <p className="mt-1 text-sm text-stone-500">Código: {room.slug}</p>
+                </div>
+                <span className={`mt-1 inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ${realtimeStatus === 'connected' ? 'bg-emerald-50 text-emerald-800' : 'bg-amber-50 text-amber-800'}`}>
+                  {realtimeStatus === 'connected' ? (
+                    <Wifi className="size-3.5" aria-hidden="true" />
+                  ) : (
+                    <WifiOff className="size-3.5" aria-hidden="true" />
+                  )}
+                  {realtimeStatus === 'connected' ? 'En vivo' : 'Conectando'}
+                </span>
+              </div>
 
               {editingName ? (
                 <form onSubmit={saveName} className="mt-6 rounded-2xl bg-stone-50 p-4 sm:p-5">
@@ -264,6 +596,121 @@ export default function RoomPage() {
             {!editingName && (
               <>
                 <section className="mt-5 rounded-3xl border border-stone-200/80 bg-white p-5 shadow-[0_18px_60px_-42px_rgba(28,25,23,0.3)] sm:p-7">
+                  <div className="flex items-start justify-between gap-4">
+                    <div>
+                      <p className="text-sm font-medium text-stone-500">Total de la cuenta</p>
+                      <p className="mt-1 text-3xl font-semibold tracking-tight tabular-nums text-stone-950">
+                        {formatPrice(accountTotal, room.currency)}
+                      </p>
+                      <p className="mt-1 text-xs text-stone-500">
+                        {formatPrice(subtotal, room.currency)} subtotal + {formatPrice(tipTotal, room.currency)} propina
+                      </p>
+                    </div>
+                    <span className="grid size-11 shrink-0 place-items-center rounded-2xl bg-emerald-50 text-emerald-800">
+                      <ReceiptText className="size-5" aria-hidden="true" />
+                    </span>
+                  </div>
+
+                  <div className="mt-6 rounded-2xl bg-stone-50 p-4">
+                    <div className="mb-2 flex items-center justify-between gap-3 text-xs font-medium">
+                      <span className="text-stone-700">Asignado a participantes</span>
+                      <span className="tabular-nums text-stone-600">{Math.round(assignedProgress)}%</span>
+                    </div>
+                    <div
+                      className="h-2.5 overflow-hidden rounded-full bg-stone-200"
+                      role="progressbar"
+                      aria-label="Progreso de la cuenta asignada"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={Math.round(assignedProgress)}
+                    >
+                      <div
+                        className="h-full rounded-full bg-emerald-600 transition-[width] duration-300"
+                        style={{ width: `${assignedProgress}%` }}
+                      />
+                    </div>
+                    <div className="mt-2 flex justify-between gap-3 text-xs tabular-nums">
+                      <span className="text-emerald-800">{formatPrice(assignedSubtotal, room.currency)} asignado</span>
+                      <span className="text-stone-500">{formatPrice(unassignedSubtotal, room.currency)} por asignar</span>
+                    </div>
+                  </div>
+
+                  <div className="mt-4 rounded-2xl bg-emerald-800 p-4 text-white sm:p-5">
+                    <p className="text-sm font-medium text-emerald-100">Tu total a pagar (con propina)</p>
+                    <p className="mt-1 text-3xl font-semibold tracking-tight tabular-nums">
+                      {formatPrice(ownTotal, room.currency)}
+                    </p>
+                    <p className="mt-1 text-xs text-emerald-100/90">
+                      Tu parte {formatPrice(ownSubtotal, room.currency)} + {tipPercent}% de propina
+                    </p>
+                  </div>
+                </section>
+
+                <section className="mt-5 rounded-3xl border border-stone-200/80 bg-white p-5 shadow-[0_18px_60px_-42px_rgba(28,25,23,0.3)] sm:p-7">
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-lg font-semibold tracking-tight text-stone-950">Propina</h2>
+                    {savingTip && <LoaderCircle className="size-4 animate-spin text-stone-400" aria-label="Guardando propina" />}
+                  </div>
+                  <p className="mt-1 text-sm text-stone-500">Se reparte según lo que paga cada quien.</p>
+                  <div className="mt-4 grid grid-cols-4 gap-2">
+                    {TIP_PRESETS.map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        disabled={savingTip}
+                        onClick={() => updateTip(preset)}
+                        aria-pressed={selectedPreset === preset}
+                        className={`min-h-12 rounded-xl border px-2 text-sm font-semibold transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700 disabled:opacity-60 ${selectedPreset === preset ? 'border-emerald-700 bg-emerald-50 text-emerald-900' : 'border-stone-200 bg-white text-stone-700 hover:border-stone-400'}`}
+                      >
+                        {preset}%
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      disabled={savingTip}
+                      onClick={() => {
+                        setCustomTip(TIP_PRESETS.includes(tipPercent) ? '' : String(tipPercent))
+                        setShowCustomTip((visible) => !visible)
+                      }}
+                      aria-pressed={selectedPreset === 'custom' || showCustomTip}
+                      className={`min-h-12 rounded-xl border px-2 text-sm font-semibold transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700 disabled:opacity-60 ${(selectedPreset === 'custom' || showCustomTip) ? 'border-emerald-700 bg-emerald-50 text-emerald-900' : 'border-stone-200 bg-white text-stone-700 hover:border-stone-400'}`}
+                    >
+                      Otro
+                    </button>
+                  </div>
+                  {showCustomTip && (
+                    <form onSubmit={applyCustomTip} className="mt-3 flex gap-2">
+                      <label className="sr-only" htmlFor="custom-tip">Porcentaje personalizado</label>
+                      <div className="flex min-h-12 flex-1 items-center rounded-xl border border-stone-300 px-3 focus-within:border-emerald-700 focus-within:ring-2 focus-within:ring-emerald-700/15">
+                        <input
+                          id="custom-tip"
+                          type="number"
+                          inputMode="numeric"
+                          min="0"
+                          max="100"
+                          step="1"
+                          required
+                          value={customTip}
+                          onChange={(event) => setCustomTip(event.target.value)}
+                          placeholder="Porcentaje"
+                          className="h-11 min-w-0 flex-1 bg-transparent text-base outline-none placeholder:text-stone-400"
+                        />
+                        <span className="text-sm text-stone-500">%</span>
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={savingTip || customTip === ''}
+                        className="inline-flex min-h-12 items-center justify-center gap-1.5 rounded-xl bg-stone-900 px-4 text-sm font-semibold text-white disabled:opacity-60"
+                      >
+                        <Check className="size-4" aria-hidden="true" />
+                        Aplicar
+                      </button>
+                    </form>
+                  )}
+                  {tipError && <p className="mt-3 text-sm text-rose-700" role="alert">{tipError}</p>}
+                </section>
+
+                <section className="mt-5 rounded-3xl border border-stone-200/80 bg-white p-5 shadow-[0_18px_60px_-42px_rgba(28,25,23,0.3)] sm:p-7">
                   <div className="flex items-end justify-between gap-3">
                     <div>
                       <h2 className="text-lg font-semibold tracking-tight text-stone-950">Lo que pidieron</h2>
@@ -271,8 +718,9 @@ export default function RoomPage() {
                         {items.length === 1 ? '1 plato en la cuenta' : `${items.length} platos en la cuenta`}
                       </p>
                     </div>
-                    <span className="rounded-full bg-stone-100 px-3 py-1 text-xs font-medium text-stone-600">
-                      {room.currency || '$'}
+                    <span className="inline-flex items-center gap-1 rounded-full bg-stone-100 px-3 py-1 text-xs font-medium text-stone-600">
+                      <UsersRound className="size-3.5" aria-hidden="true" />
+                      {participantTotals.length}
                     </span>
                   </div>
 
@@ -282,19 +730,63 @@ export default function RoomPage() {
                       <p className="mt-1 text-sm text-stone-500">Agrega el primero para empezar la cuenta.</p>
                     </div>
                   ) : (
-                    <ul className="mt-4 divide-y divide-stone-100">
-                      {items.map((item) => (
-                        <li key={item.id} className="flex min-h-14 items-center justify-between gap-4 py-3">
-                          <span className="min-w-0 break-words text-sm font-medium text-stone-800">
-                            {item.name}
-                          </span>
-                          <span className="shrink-0 text-sm font-semibold tabular-nums text-stone-950">
-                            {formatPrice(item.price, room.currency)}
-                          </span>
-                        </li>
-                      ))}
+                    <ul className="mt-4 space-y-3">
+                      {items.map((item) => {
+                        const itemClaims = claimsByItem.get(item.id) || []
+                        const itemShare = itemClaims.length
+                          ? Number(item.price) / itemClaims.length
+                          : Number(item.price)
+                        const isClaimed = itemClaims.some(
+                          (claim) => claim.participant_name === participantName,
+                        )
+
+                        return (
+                          <li key={item.id}>
+                            <button
+                              type="button"
+                              onClick={() => toggleClaim(item)}
+                              disabled={busyItemId !== ''}
+                              aria-pressed={isClaimed}
+                              className={`w-full rounded-2xl border p-4 text-left transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700 disabled:cursor-wait disabled:opacity-70 ${isClaimed ? 'border-emerald-300 bg-emerald-50/70' : 'border-stone-200 bg-white hover:border-stone-300 hover:bg-stone-50'}`}
+                            >
+                              <span className="flex items-start justify-between gap-4">
+                                <span className="min-w-0">
+                                  <span className="block break-words text-sm font-semibold text-stone-900">
+                                    {item.name}
+                                  </span>
+                                  <span className="mt-1 block text-xs text-stone-500">
+                                    {itemClaims.length
+                                      ? `${itemClaims.length} ${itemClaims.length === 1 ? 'persona comparte' : 'personas comparten'} · ${formatPrice(itemShare, room.currency)} por persona`
+                                      : 'Sin asignar · toca para reclamar'}
+                                  </span>
+                                </span>
+                                <span className="shrink-0 text-sm font-semibold tabular-nums text-stone-950">
+                                  {formatPrice(item.price, room.currency)}
+                                </span>
+                              </span>
+                              {itemClaims.length > 0 && (
+                                <span className="mt-3 flex flex-wrap gap-2">
+                                  {itemClaims.map((claim) => (
+                                    <span
+                                      key={claim.id}
+                                      className={`inline-flex min-h-8 items-center rounded-full px-3 py-1 text-xs font-medium ${claim.participant_name === participantName ? 'bg-emerald-700 text-white' : 'bg-stone-100 text-stone-700'}`}
+                                    >
+                                      {claim.participant_name} · {formatPrice(itemShare, room.currency)}
+                                    </span>
+                                  ))}
+                                </span>
+                              )}
+                            </button>
+                          </li>
+                        )
+                      })}
                     </ul>
                   )}
+                  {claimError && <p className="mt-3 text-sm text-rose-700" role="alert">{claimError}</p>}
+                  <p className="mt-4 text-xs leading-5 text-stone-500">
+                    Toca un plato para agregarlo o quitarlo de tu parte.
+                  </p>
+                  {liveError && <p className="mt-2 text-xs leading-5 text-amber-800" role="status">{liveError}</p>}
                 </section>
 
                 <section className="mt-5 rounded-3xl border border-stone-200/80 bg-white p-5 shadow-[0_18px_60px_-42px_rgba(28,25,23,0.3)] sm:p-7">
@@ -355,6 +847,36 @@ export default function RoomPage() {
                       </p>
                     )}
                   </form>
+                </section>
+
+                <section className="mb-8 mt-5 rounded-3xl border border-stone-200/80 bg-white p-5 shadow-[0_18px_60px_-42px_rgba(28,25,23,0.3)] sm:p-7">
+                  <div className="mb-4 flex items-center gap-2">
+                    <UsersRound className="size-5 text-emerald-800" aria-hidden="true" />
+                    <h2 className="text-lg font-semibold tracking-tight text-stone-950">Total por persona</h2>
+                  </div>
+                  {participantTotals.length === 0 ? (
+                    <p className="rounded-2xl bg-stone-50 px-4 py-5 text-center text-sm text-stone-500">
+                      Los totales aparecerán cuando alguien reclame un plato.
+                    </p>
+                  ) : (
+                    <ul className="divide-y divide-stone-100">
+                      {participantTotals.map((person) => (
+                        <li key={person.name} className="flex items-center justify-between gap-4 py-3">
+                          <div className="min-w-0">
+                            <p className="truncate text-sm font-semibold text-stone-900">
+                              {person.name}{person.name === participantName ? ' (tú)' : ''}
+                            </p>
+                            <p className="mt-0.5 text-xs text-stone-500">
+                              {formatPrice(person.subtotal, room.currency)} + {formatPrice(person.tip, room.currency)} propina
+                            </p>
+                          </div>
+                          <p className="shrink-0 text-sm font-semibold tabular-nums text-stone-950">
+                            {formatPrice(person.total, room.currency)}
+                          </p>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                 </section>
               </>
             )}
